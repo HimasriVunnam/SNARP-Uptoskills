@@ -1193,23 +1193,65 @@ function SubmitWizard({ user }) {
     }))
     touch('authors')
     setDuplicateError(false)
+}
+const chooseFile = async (nextFile) => {
+  if (!nextFile) return
+
+  const resetFile = (message) => {
+    setFile(null)
+    setPreviewUrl('')
+    setAnalysis({
+      status: 'idle',
+      error: '',
+      result: null,
+      filled: [],
+      snapshot: null,
+      missing: [],
+    })
+    setErrors((current) => ({ ...current, pdf: message }))
+    if (fileInputRef.current) fileInputRef.current.value = ''
   }
 
-  const chooseFile = (nextFile) => {
-    if (!nextFile) return
-    setFile(nextFile)
-    setPreviewUrl('')
-    setAnalysis({ status: 'idle', error: '', result: null, filled: [], snapshot: null, missing: [] })
-    setErrors((current) => ({ ...current, pdf: undefined }))
-    setServerError('')
-    setDuplicateError(false)
-    requestKeyRef.current = null
-    if (nextFile.size > MAX_PDF_BYTES) {
-      setErrors((current) => ({ ...current, pdf: 'PDF must be 10 MB or smaller' }))
-    } else if (!/\.pdf$/i.test(nextFile.name) && nextFile.type !== 'application/pdf') {
-      setErrors((current) => ({ ...current, pdf: 'Choose a PDF file' }))
-    }
+  if (nextFile.size > MAX_PDF_BYTES) {
+    resetFile('PDF must be 10 MB or smaller')
+    return
   }
+
+  if (!/\.pdf$/i.test(nextFile.name) &&
+      nextFile.type !== 'application/pdf') {
+    resetFile('Choose a PDF file')
+    return
+  }
+
+  try {
+    const signature = new Uint8Array(
+      await nextFile.slice(0, 5).arrayBuffer()
+    )
+
+    if (String.fromCharCode(...signature) !== '%PDF-') {
+      resetFile('The selected file is not a valid PDF')
+      return
+    }
+  } catch {
+    resetFile('Could not read this file. Choose another PDF.')
+    return
+  }
+
+  setFile(nextFile)
+  setPreviewUrl('')
+  setAnalysis({
+    status: 'idle',
+    error: '',
+    result: null,
+    filled: [],
+    snapshot: null,
+    missing: [],
+  })
+  setErrors((current) => ({ ...current, pdf: undefined }))
+  setServerError('')
+  setDuplicateError(false)
+  requestKeyRef.current = null
+}
 
   const removeFile = () => {
     setFile(null)
@@ -1268,10 +1310,31 @@ function SubmitWizard({ user }) {
       setAnalysis({ status: 'done', error: '', result, filled, snapshot, missing })
       return true
     } catch (err) {
-      const message = err.status === 404 ? 'PDF suggestions are not available on this server yet. Restart the backend and try again, or fill in the details by hand.' : err.message
-      setAnalysis({ status: 'error', error: message, result: null, filled: [], snapshot: null, missing: [] })
-      return false
-    }
+  let message
+
+  if (err.status === 404) {
+    message = 'PDF analysis is currently unavailable.'
+  } else if (err.status === 503) {
+    message = 'The server is busy. Please try again shortly.'
+  } else if (err.status === 422) {
+    message = err.message || 'The PDF could not be processed. It may be unreadable or protected.'
+  } else if (!err.status) {
+    message = 'Unable to connect to the server. Please check your connection and try again.'
+  } else {
+    message = err.message || 'PDF analysis failed. Please try again.'
+  }
+
+  setAnalysis({
+    status: 'error',
+    error: message,
+    result: null,
+    filled: [],
+    snapshot: null,
+    missing: [],
+  })
+
+  return false
+}
   }
 
   const undoSuggestions = () => {
@@ -1520,7 +1583,12 @@ function SubmitWizard({ user }) {
                 <span className="field-error" id="p-pdf-error">{errors.pdf}</span>
                 {file && (
                   <div className="upload-actions">
-                    <button type="button" className="btn btn-secondary btn-sm" onClick={suggest} disabled={!!errors.pdf || analysis.status === 'loading'}>
+                    <button
+  type="button"
+  className="btn btn-secondary btn-sm"
+  onClick={suggest}
+  disabled={!!errors.pdf || analysis.status === 'loading'}
+>
                       <MagicWand size={15} /> {analysis.status === 'loading' ? 'Reading your PDF…' : analysis.status === 'done' ? 'Suggest again' : 'Suggest details'}
                     </button>
                     {!errors.pdf && <button type="button" className="btn btn-ghost btn-sm" onClick={togglePreview} aria-pressed={!!previewUrl}><FilePdf size={15} /> {previewUrl ? 'Hide preview' : 'Preview'}</button>}
@@ -1533,6 +1601,11 @@ function SubmitWizard({ user }) {
                 {analysis.status === 'done' ? (
                   <div className={`scan-report ${suggestion.text_found && suggestion.looks_like_paper ? '' : 'warn'}`} role="status">
                     <h3><MagicWand size={16} /> {analysis.filled.length ? `Filled ${analysis.filled.length} field${analysis.filled.length === 1 ? '' : 's'} from your PDF` : 'Nothing new to fill in'}</h3>
+                    <div className="scan-summary">
+  <p><strong>Pages detected:</strong> {suggestion.pages ?? 'Unavailable'}</p>
+  <p><strong>Readable text:</strong> {suggestion.text_found ? 'Yes' : 'No'}</p>
+  <p><strong>Research paper:</strong> {suggestion.looks_like_paper ? 'Yes' : 'Not confirmed'}</p>
+</div>
                     <ul className="scan-list">
                       {FOUND.map(([key, label]) => {
                         const ok = !!foundValue(key)
@@ -1546,7 +1619,8 @@ function SubmitWizard({ user }) {
                     {analysis.snapshot && analysis.filled.length > 0 && <button type="button" className="link-btn" onClick={undoSuggestions}>Undo all suggestions</button>}
                   </div>
                 ) : analysis.status === 'error' ? (
-                  <div className="scan-report warn" role="alert"><h3><Warning size={16} /> Couldn&apos;t read this PDF</h3><p>{analysis.error}</p><p>You can still continue and fill in the details yourself.</p></div>
+                  <div className="scan-report warn" role="alert"><h3><Warning size={16} /> Couldn&apos;t read this PDF</h3><p role="alert">{analysis.error}</p>
+<p>You can still continue by filling in the details yourself.</p></div>
                 ) : (
                   <div className="scan-report idle">
                     <h3><MagicWand size={16} /> Smart fill</h3>
@@ -1577,7 +1651,7 @@ function SubmitWizard({ user }) {
                 <div><h2 id="step-2-title">Paper details</h2><p>Check what was filled in and complete the rest.</p></div>
                 {file && !previewUrl && <button type="button" className="btn btn-ghost btn-sm wizard-head-action" onClick={togglePreview}><FilePdf size={15} /> Show PDF alongside</button>}
               </header>
-
+analysis.status === 'loading'
               <div className={`field ${fromPdf.title ? 'suggested' : ''}`} data-field="title">
                 <label htmlFor="p-title">Paper title <span className="req" aria-hidden="true">*</span>{fromPdf.title && <FromPdf />}<span className="field-count">{form.title.length}/300</span></label>
                 <input id="p-title" className="title-input" value={form.title} maxLength={300} onChange={(e) => update('title', e.target.value)} aria-invalid={!!errors.title} aria-describedby="p-title-error" aria-required="true" placeholder="The full title of your paper" />
