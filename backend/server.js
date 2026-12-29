@@ -13,10 +13,11 @@ import {
   groupStories, mp4Duration, parseOverlay, sniffVideo, splitVideo,
   STORY_ACTIVE_LIMIT, STORY_BACKGROUNDS, STORY_IMAGE_MAX_BYTES, STORY_KINDS, STORY_VIDEO_MAX_BYTES, STORY_VIDEO_MAX_SECONDS,
 } from './story.js'
-import { DEFAULT_MAX_PDF_BYTES, isPdf, validatePaperSubmission } from './paper.js'
+import { DEFAULT_MAX_PDF_BYTES, inspectPdfUpload, isPdf, pdfUploadFileFilter, validatePaperSubmission } from './paper.js'
 import { checkSuspension, EVIDENCE_LIMITS, evidenceKind, notify, REPORT_STATUSES, reportAction, reportActionProblem, SUSPENSION_MESSAGE, SUSPENSION_THRESHOLD, validateReport, WARNING_MESSAGE } from './contentReports.js'
 import { createStoryRouter, storyAudienceSql } from './stories/routes.js'
 import { analysePdf } from './pdf-analysis.js'
+import { buildErrorValidationReport, buildValidationReport, mapPdfErrorToHttp } from './pdf-validation.js'
 import { rankRecommendations } from './recommendations.js'
 import { createSessionToken, REMEMBERED_SESSION_SECONDS, TEMPORARY_SESSION_SECONDS, verifySessionToken } from './session.js'
 import { FAILED_ALERT_THRESHOLD, isNewSignIn, LOGIN_EVENT_KINDS, networkOf, NEW_SIGNIN_LOOKBACK_DAYS, normalizeIp, TWO_STEP_ALERT_THRESHOLD } from './security.js'
@@ -52,7 +53,7 @@ const SERVE_FRONTEND = process.env.SERVE_FRONTEND !== 'false' && existsSync(join
 const IS_PRODUCTION = process.env.NODE_ENV === 'production'
 const DATABASE_URL = process.env.DATABASE_URL?.trim() || ''
 const DB_NAME = process.env.PGDATABASE || 'snarp'
-const dbConfig = DATABASE_URL ? { connectionString: DATABASE_URL } : { database: DB_NAME }
+const dbConfig = { ...(DATABASE_URL ? { connectionString: DATABASE_URL } : { database: DB_NAME }), connectionTimeoutMillis: 10000 }
 const DB_AUTO_CREATE = process.env.DB_AUTO_CREATE
   ? process.env.DB_AUTO_CREATE === 'true'
   : !IS_PRODUCTION && !DATABASE_URL
@@ -118,7 +119,7 @@ async function createDatabaseIfMissing() {
 
 async function setupDb() {
   if (DB_AUTO_CREATE) await createDatabaseIfMissing()
-  const pool = new pg.Pool({ ...dbConfig, max: PG_POOL_MAX })
+  const pool = new pg.Pool({ ...dbConfig, max: PG_POOL_MAX, idleTimeoutMillis: 300000, keepAlive: true, keepAliveInitialDelayMillis: 10000 })
   pool.on('error', (err) => log('error', 'database_pool_error', { code: err.code ?? 'unknown' }))
   try {
     await runMigrations(pool, new URL('./migrations/', import.meta.url))
@@ -129,7 +130,22 @@ async function setupDb() {
   return pool
 }
 
-const pool = await setupDb().catch((err) => {
+const RETRYABLE_DB_ERRORS = new Set(['ECONNREFUSED', 'ECONNRESET', 'ETIMEDOUT', 'ENOTFOUND', 'EAI_AGAIN', '57P03'])
+async function setupDbWithRetry(attempts = 5) {
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      return await setupDb()
+    } catch (err) {
+      const retryable = RETRYABLE_DB_ERRORS.has(err.code) || /timeout|terminated unexpectedly/i.test(err.message ?? '')
+      if (!retryable || attempt >= attempts) throw err
+      const waitMs = 2000 * 2 ** (attempt - 1)
+      log('warn', 'database_setup_retry', { attempt, waitMs, code: err.code ?? 'unknown', message: err.message })
+      await new Promise((resolve) => setTimeout(resolve, waitMs))
+    }
+  }
+}
+
+const pool = await setupDbWithRetry().catch((err) => {
   log('error', 'database_setup_failed', { code: err.code ?? 'unknown', message: err.message })
   console.error('Check DATABASE_URL or PGHOST/PGPORT/PGUSER/PGPASSWORD/PGDATABASE')
   process.exit(1)
@@ -273,7 +289,7 @@ const passwordLimiter = rateLimit({
 })
 
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 5 * 1024 * 1024, files: 1, fields: 20, fieldSize: 64 * 1024 } })
-const paperUpload = multer({ storage: multer.memoryStorage(), limits: { fileSize: MAX_PDF_BYTES, files: 1 } })
+const paperUpload = multer({ storage: multer.memoryStorage(), limits: { fileSize: MAX_PDF_BYTES, files: 1 }, fileFilter: pdfUploadFileFilter })
 
 const publicUser = ({
   id, name, email, role, created_at, profile_image_id,
@@ -2084,13 +2100,23 @@ for (const [path, joinColumn, matchColumn] of [['followers', 'follower_id', 'fol
   })
 }
 
+const PROFILE_THEMES = ['navy', 'green', 'purple', 'maroon', 'charcoal']
+
+app.put('/api/me/profile-theme', auth, async (req, res) => {
+  const theme = req.body?.theme
+  if (!PROFILE_THEMES.includes(theme)) return res.status(400).json({ error: 'Choose one of the available themes' })
+  await pool.query(`INSERT INTO user_profiles (user_id, profile_theme) VALUES ($1, $2)
+    ON CONFLICT (user_id) DO UPDATE SET profile_theme = EXCLUDED.profile_theme, updated_at = now()`, [req.userId, theme])
+  res.json({ profile_theme: theme })
+})
+
 app.get('/api/users/:id', optionalAuth, async (req, res) => {
   if (!isPgId(req.params.id)) return res.status(404).json({ error: 'User not found' })
   const { rows } = await pool.query(
     `SELECT u.id, u.name, CASE WHEN u.role = 'admin' THEN 'author' ELSE u.role END AS role, u.created_at, u.profile_image_id,
       COALESCE(up.institution, '') AS institution, COALESCE(up.department, '') AS department,
       COALESCE(up.research_interests, '{}') AS research_interests, COALESCE(up.bio, '') AS bio,
-      COALESCE(up.skills, '{}') AS skills, COALESCE(up.links, '[]'::jsonb) AS links,
+      COALESCE(up.skills, '{}') AS skills, COALESCE(up.links, '[]'::jsonb) AS links, COALESCE(up.profile_theme, 'navy') AS profile_theme,
       (SELECT count(*)::int FROM posts WHERE user_id = u.id) AS post_count,
       (SELECT count(*)::int FROM papers p WHERE (p.user_id = u.id OR p.authors @> jsonb_build_array(jsonb_build_object('user_id', u.id))) AND p.status = 'published') AS paper_count,
       (SELECT count(*)::int FROM follows WHERE followee_id = u.id) AS follower_count,
@@ -2103,7 +2129,7 @@ app.get('/api/users/:id', optionalAuth, async (req, res) => {
   if (!rows[0]) return res.status(404).json({ error: 'User not found' })
   const user = rows[0]
   const pinnedPostId = isPgId(req.query.post) ? req.query.post : null
-  const posts = await pool.query(
+  const [posts, papers, activity, xp, recent] = await Promise.all([pool.query(
     `SELECT p.id, p.user_id, p.body, p.image_id, p.created_at, p.updated_at,
       (SELECT count(*)::int FROM likes l WHERE l.post_id = p.id) AS like_count, (SELECT count(*)::int FROM post_views pv WHERE pv.post_id = p.id) AS view_count,
       EXISTS (SELECT 1 FROM likes l WHERE l.post_id = p.id AND l.user_id = $2) AS liked_by_me,
@@ -2116,8 +2142,7 @@ app.get('/api/users/:id', optionalAuth, async (req, res) => {
      )
      ORDER BY CASE WHEN p.id = $3 THEN 0 ELSE 1 END, p.created_at DESC, p.id DESC LIMIT 20`,
     [user.id, req.userId ?? null, pinnedPostId]
-  )
-  const papers = await pool.query(
+  ), pool.query(
     `SELECT p.id, p.title, p.domain, p.tags, COALESCE(p.published_at, p.created_at) AS published_at,
        (SELECT count(*)::int FROM paper_likes pl WHERE pl.paper_id = p.id) AS like_count, (SELECT count(*)::int FROM paper_views pw WHERE pw.paper_id = p.id) AS view_count,
        (SELECT count(*)::int FROM paper_comments pc WHERE pc.paper_id = p.id) AS comment_count
@@ -2125,13 +2150,48 @@ app.get('/api/users/:id', optionalAuth, async (req, res) => {
      FROM papers p WHERE (p.user_id = $1 OR p.authors @> jsonb_build_array(jsonb_build_object('user_id', $1::int))) AND p.status = 'published'
      ORDER BY COALESCE(p.published_at, p.created_at) DESC, p.id DESC LIMIT 20`,
     [user.id]
-  )
+  ), pool.query(
+    `SELECT to_char(day, 'YYYY-MM-DD') AS day, count(*)::int AS count FROM (
+       SELECT (created_at AT TIME ZONE 'UTC')::date AS day FROM posts WHERE user_id = $1 AND created_at > now() - interval '18 weeks'
+       UNION ALL
+       SELECT (COALESCE(published_at, created_at) AT TIME ZONE 'UTC')::date FROM papers
+        WHERE (user_id = $1 OR authors @> jsonb_build_array(jsonb_build_object('user_id', $1::int))) AND status = 'published'
+          AND COALESCE(published_at, created_at) > now() - interval '18 weeks'
+     ) entries GROUP BY day`,
+    [user.id]
+  ),
+    pool.query(
+      `SELECT (SELECT count(*)::int * 3 FROM posts WHERE user_id = $1)
+         + (SELECT count(*)::int FROM likes l JOIN posts p ON p.id = l.post_id WHERE p.user_id = $1 AND l.user_id <> $1)
+         + (SELECT count(*)::int FROM comments c JOIN posts p ON p.id = c.post_id WHERE c.user_id = $1 AND p.user_id <> $1)
+         + (SELECT count(*)::int * 5 FROM papers WHERE user_id = $1 AND status = 'published') AS xp`,
+      [user.id]
+    ),
+    pool.query(
+      `SELECT * FROM (
+         SELECT 'post' AS kind, p.id::text AS ref, left(p.body, 80) AS label, p.created_at AS at FROM posts p WHERE p.user_id = $1
+         UNION ALL
+         SELECT 'paper', p.id::text, p.title, COALESCE(p.published_at, p.created_at) FROM papers p
+          WHERE (p.user_id = $1 OR p.authors @> jsonb_build_array(jsonb_build_object('user_id', $1::int))) AND p.status = 'published'
+         UNION ALL
+         SELECT 'follow', u.id::text, u.name, f.created_at FROM follows f JOIN users u ON u.id = f.followee_id
+          WHERE f.follower_id = $1 AND u.blocked_at IS NULL
+         UNION ALL
+         SELECT 'comment', p.id::text, pu.name, c.created_at FROM comments c JOIN posts p ON p.id = c.post_id JOIN users pu ON pu.id = p.user_id
+          WHERE c.user_id = $1 AND p.user_id <> $1 AND pu.blocked_at IS NULL
+       ) events ORDER BY at DESC LIMIT 20`,
+      [user.id]
+    ),
+  ])
   const { profile_image_id, ...publicProfile } = user
   res.json({
     ...publicProfile,
     avatar_url: profile_image_id ? `/api/images/${profile_image_id}` : null,
     posts: posts.rows,
     papers: papers.rows,
+    activity: Object.fromEntries(activity.rows.map((row) => [row.day, row.count])),
+    xp: xp.rows[0].xp,
+    recent_activity: recent.rows,
   })
 })
 
@@ -2173,6 +2233,34 @@ app.put('/api/auth/me/photo', auth, writeLimiter, upload.single('photo'), async 
     await client.query('COMMIT')
     transactionStarted = false
     res.json({ avatar_url: `/api/images/${imageId}` })
+  } catch (err) {
+    if (transactionStarted) await client.query('ROLLBACK')
+    throw err
+  } finally {
+    client.release()
+  }
+})
+
+app.delete('/api/auth/me/photo', auth, writeLimiter, async (req, res) => {
+  const client = await pool.connect()
+  let transactionStarted = false
+  try {
+    await client.query('BEGIN')
+    transactionStarted = true
+    const { rows } = await client.query('SELECT profile_image_id FROM users WHERE id = $1 FOR UPDATE', [req.userId])
+    const previousImageId = rows[0]?.profile_image_id
+    await client.query('UPDATE users SET profile_image_id = NULL WHERE id = $1', [req.userId])
+    if (previousImageId) {
+      await client.query(
+        `DELETE FROM images WHERE id = $1
+          AND NOT EXISTS (SELECT 1 FROM posts WHERE image_id = $1)
+          AND NOT EXISTS (SELECT 1 FROM users WHERE profile_image_id = $1)`,
+        [previousImageId]
+      )
+    }
+    await client.query('COMMIT')
+    transactionStarted = false
+    res.json({ avatar_url: null })
   } catch (err) {
     if (transactionStarted) await client.query('ROLLBACK')
     throw err
@@ -3933,17 +4021,35 @@ const analyseLimiter = rateLimit({
 })
 
 app.post('/api/papers/analyze', auth, requireAuthor, analyseLimiter, paperUpload.single('pdf'), async (req, res) => {
-  if (!req.file) return res.status(400).json({ error: 'Choose a PDF to analyse', field: 'pdf' })
-  if (!isPdf(req.file.buffer)) return res.status(400).json({ error: 'The selected file is not a valid PDF', field: 'pdf' })
+  const fileValidation = inspectPdfUpload(req.file, MAX_PDF_BYTES)
+  if (fileValidation.status === 'Failed') {
+    const first = fileValidation.errors[0] ?? { code: 'invalid_pdf', message: 'The selected file is not a valid PDF' }
+    const message = first.code === 'missing'
+      ? 'Choose a PDF to analyse'
+      : first.code === 'invalid_pdf'
+        ? 'The selected file is not a valid PDF'
+        : first.message
+    return res.status(400).json({
+      error: message,
+      code: first.code,
+      field: 'pdf',
+      validation_report: buildErrorValidationReport({ fileValidation, errorCode: first.code, errorMessage: message }),
+    })
+  }
   try {
-    res.json(await analysePdf(req.file.buffer))
+    const analysis = await analysePdf(req.file.buffer)
+    const validation_report = buildValidationReport({ fileValidation, analysis })
+    res.json({ ...analysis, validation_report })
   } catch (err) {
-    if (err.code === 'busy') return res.status(503).json({ error: 'The server is reading other PDFs. Try again in a few seconds.' })
-    log('warn', 'pdf_analysis_failed', { reason: err.code ?? 'error', message: err.message })
-    const message = err.code === 'timeout'
-      ? 'This PDF took too long to read. Fill in the details by hand.'
-      : 'We could not read this PDF. It may be damaged or protected; fill in the details by hand.'
-    res.status(422).json({ error: message })
+    const mapped = mapPdfErrorToHttp(err)
+    if (mapped.status === 503) return res.status(503).json({ error: mapped.message, code: mapped.code })
+    if (mapped.status >= 422) log('warn', 'pdf_analysis_failed', { reason: mapped.code, message: err.message })
+    res.status(mapped.status).json({
+      error: mapped.message,
+      code: mapped.code,
+      field: 'pdf',
+      validation_report: buildErrorValidationReport({ fileValidation, errorCode: mapped.code, errorMessage: mapped.message }),
+    })
   }
 })
 
@@ -3986,6 +4092,24 @@ app.post('/api/papers/submit', auth, requireAuthor, writeLimiter, paperUpload.si
     throw err
   }
 
+  // Validate PDF readability & structure (blocks invalid/empty/corrupted/encrypted PDFs; allows missing sections with warnings).
+  const fileValidation = inspectPdfUpload(req.file, MAX_PDF_BYTES)
+  let validationReport = null
+  try {
+    const analysis = await analysePdf(paper.pdfData)
+    validationReport = buildValidationReport({ fileValidation, analysis })
+  } catch (err) {
+    const mapped = mapPdfErrorToHttp(err)
+    if (mapped.status === 503) return res.status(503).json({ error: mapped.message, code: mapped.code })
+    log('warn', 'pdf_submit_validation_failed', { reason: mapped.code, message: err.message })
+    return res.status(mapped.status).json({
+      error: mapped.message,
+      code: mapped.code,
+      field: 'pdf',
+      validation_report: buildErrorValidationReport({ fileValidation, errorCode: mapped.code, errorMessage: mapped.message }),
+    })
+  }
+
   // Duplicate detection: the same PDF file, the same text (normalized) or the same DOI cannot be submitted twice.
   const fHash = fileHash(paper.pdfData)
   let cHash = null
@@ -3994,21 +4118,34 @@ app.post('/api/papers/submit', auth, requireAuthor, writeLimiter, paperUpload.si
     pdfText = await extractPdfText(paper.pdfData)
     cHash = contentHash(pdfText)
   } catch {
-    return res.status(400).json({ error: 'The uploaded PDF is corrupted, password-protected, or unreadable.', field: 'pdf' })
+    return res.status(422).json({
+      error: 'The uploaded PDF is corrupted, password-protected, or unreadable.',
+      code: 'corrupted',
+      field: 'pdf',
+      validation_report: buildErrorValidationReport({
+        fileValidation,
+        errorCode: 'corrupted',
+        errorMessage: 'The uploaded PDF is corrupted, password-protected, or unreadable.',
+      }),
+    })
   }
   const duplicate = { status: 409, body: { code: 'DUPLICATE_PAPER', error: 'This research paper has already been submitted to SNARP.', message: 'This research paper has already been submitted to SNARP.' } }
   const dupCheck = await checkDuplicate(pool, { fileHash: fHash, contentHash: cHash, doi: normalizeDoi(paper.doi) })
   if (dupCheck.isDuplicate) return res.status(duplicate.status).json(duplicate.body)
 
+  const pageCount = Number.isInteger(validationReport?.page_count) && validationReport.page_count >= 0
+    ? validationReport.page_count
+    : null
   let inserted
   try {
     inserted = await pool.query(
       `INSERT INTO papers
          (user_id, title, abstract, doi, domain, tags, authors, pdf_data, pdf_filename,
-          pdf_content_type, pdf_size, additional_notes, idempotency_key, status, file_hash, content_hash, publication_date)
-       VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8, $9, 'application/pdf', $10, $11, $12, $13, $14, $15, $16)
+          pdf_content_type, pdf_size, additional_notes, idempotency_key, status, file_hash, content_hash, publication_date,
+          validation_report, page_count)
+       VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8, $9, 'application/pdf', $10, $11, $12, $13, $14, $15, $16, $17::jsonb, $18)
        ON CONFLICT (user_id, idempotency_key) DO NOTHING
-       RETURNING id, title, status, created_at`,
+       RETURNING id, title, status, created_at, page_count, validation_report`,
       [
         req.userId,
         paper.title,
@@ -4026,6 +4163,8 @@ app.post('/api/papers/submit', auth, requireAuthor, writeLimiter, paperUpload.si
         fHash,
         cHash,
         paper.publicationDate,
+        validationReport ? JSON.stringify(validationReport) : null,
+        pageCount,
       ]
     )
   } catch (err) {
@@ -4041,7 +4180,7 @@ app.post('/api/papers/submit', auth, requireAuthor, writeLimiter, paperUpload.si
   if (result) watchInBackground(saveFingerprint(pool, result.id, pdfText), 'paper_fingerprint_failed')
   if (!result && idempotencyKey) {
     const existing = await pool.query(
-      'SELECT id, title, status, created_at FROM papers WHERE user_id = $1 AND idempotency_key = $2',
+      'SELECT id, title, status, created_at, page_count, validation_report FROM papers WHERE user_id = $1 AND idempotency_key = $2',
       [req.userId, idempotencyKey]
     )
     result = existing.rows[0]
@@ -4057,7 +4196,14 @@ app.post('/api/papers/submit', auth, requireAuthor, writeLimiter, paperUpload.si
     ).catch((err) => log('error', 'coauthor_notify_failed', { paperId: result.id, code: err.code }))
   }
 
-  res.status(statusCode).json({ id: result.id, title: result.title, status: result.status, submittedAt: result.created_at })
+  res.status(statusCode).json({
+    id: result.id,
+    title: result.title,
+    status: result.status,
+    submittedAt: result.created_at,
+    page_count: result.page_count ?? pageCount,
+    validation_report: result.validation_report ?? validationReport,
+  })
 })
 
 const likePattern = (q) => `%${q.replace(/[\\%_]/g, '\\$&')}%`
@@ -4574,7 +4720,7 @@ app.get('/api/admin/overview', auth, requireAdmin, async (_req, res) => {
       FROM generate_series(date_trunc('day', now()) - interval '13 days', date_trunc('day', now()), interval '1 day') AS d
       ORDER BY d`),
     pool.query(`SELECT a.id, a.action, a.target_type, a.target_id, a.created_at, a.actor_id, u.name AS actor_name,
-        COALESCE(a.actor_role, u.role) AS actor_role
+        COALESCE(a.actor_role, u.role) AS actor_role, CASE a.target_type WHEN 'user' THEN (SELECT tu.name FROM users tu WHERE tu.id::text = a.target_id) WHEN 'paper' THEN (SELECT tp.title FROM papers tp WHERE tp.id::text = a.target_id) END AS target_name
       FROM audit_logs a LEFT JOIN users u ON u.id = a.actor_id ORDER BY a.created_at DESC, a.id DESC LIMIT 8`),
   ])
   res.json({ ...totals[0], daily, recent })
@@ -4639,7 +4785,7 @@ app.get('/api/admin/users/:id', auth, requireAdmin, async (req, res) => {
       WHERE p.user_id = $1 OR p.authors @> jsonb_build_array(jsonb_build_object('user_id', $1::int))
       ORDER BY p.created_at DESC LIMIT 50`, [req.params.id]),
     pool.query(`SELECT a.id, a.action, a.target_type, a.target_id, a.details, a.created_at,
-        COALESCE(a.actor_role, u.role) AS actor_role, u.name AS actor_name, a.actor_id
+        COALESCE(a.actor_role, u.role) AS actor_role, u.name AS actor_name, a.actor_id, CASE a.target_type WHEN 'user' THEN (SELECT tu.name FROM users tu WHERE tu.id::text = a.target_id) WHEN 'paper' THEN (SELECT tp.title FROM papers tp WHERE tp.id::text = a.target_id) END AS target_name
       FROM audit_logs a LEFT JOIN users u ON u.id = a.actor_id
       WHERE a.actor_id = $1 OR (a.target_type = 'user' AND a.target_id = $1::text)
       ORDER BY a.created_at DESC, a.id DESC LIMIT 30`, [req.params.id]),
@@ -4722,6 +4868,27 @@ const lockUser = (column, value) => async (db) => (await db.query(
 app.put('/api/admin/users/:id/role', auth, requireAdmin, writeLimiter, (req, res) => {
   if (!isPgId(req.params.id)) return res.status(404).json({ error: 'User not found' })
   return changeRole(req, res, lockUser('id', req.params.id), String(req.body?.role ?? ''))
+})
+
+app.put('/api/admin/users/:id/password', auth, requireAdmin, writeLimiter, async (req, res) => {
+  if (!isPgId(req.params.id)) return res.status(404).json({ error: 'User not found' })
+  if (String(req.params.id) === String(req.userId)) return res.status(403).json({ error: 'Change your own password in Settings', code: 'self' })
+  const password = String(req.body?.password ?? '')
+  const result = await inTransaction(async (db) => {
+    const { rows } = await db.query('SELECT id, name, email, role FROM users WHERE id = $1 FOR UPDATE', [req.params.id])
+    const target = rows[0]
+    if (!target) return fail({ status: 404, error: 'User not found' })
+    if (target.role === 'admin') return fail({ status: 403, error: 'Super Admin passwords can only be changed by their owner' })
+    const weakness = passwordProblem(password, target)
+    if (weakness) return fail({ status: 400, error: weakness, field: 'password' })
+    await db.query('UPDATE users SET password_hash = $2 WHERE id = $1', [target.id, await bcrypt.hash(password, 10)])
+    await db.query('DELETE FROM password_resets WHERE user_id = $1 AND used_at IS NULL', [target.id])
+    const signedOut = await db.query('UPDATE auth_sessions SET revoked_at = now() WHERE user_id = $1 AND revoked_at IS NULL', [target.id])
+    await audit(db, req.userId, 'user.password_set', 'user', target.id, { role: target.role, sessionsRevoked: signedOut.rowCount })
+    return { id: target.id, name: target.name, sessionsRevoked: signedOut.rowCount }
+  })
+  if (result.problem) return sendProblem(res, result.problem)
+  res.json({ message: `Password updated for ${result.name}`, sessions_revoked: result.sessionsRevoked })
 })
 
 app.post('/api/admin/moderators', auth, requireAdmin, writeLimiter, (req, res) => {
@@ -4822,7 +4989,7 @@ app.get('/api/admin/audit-logs', auth, deskOnly('audit.read'), async (req, res) 
   const where = conditions.length ? `WHERE ${conditions.join(' AND ')}` : ''
   const [{ rows }, countResult] = await Promise.all([
     pool.query(`SELECT a.id, a.action, a.target_type, a.target_id, a.details, a.created_at, a.actor_id,
-        u.name AS actor_name, COALESCE(a.actor_role, u.role) AS actor_role
+        u.name AS actor_name, COALESCE(a.actor_role, u.role) AS actor_role, CASE a.target_type WHEN 'user' THEN (SELECT tu.name FROM users tu WHERE tu.id::text = a.target_id) WHEN 'paper' THEN (SELECT tp.title FROM papers tp WHERE tp.id::text = a.target_id) END AS target_name
       FROM audit_logs a LEFT JOIN users u ON u.id = a.actor_id ${where}
       ORDER BY a.created_at DESC, a.id DESC LIMIT $${values.length + 1} OFFSET $${values.length + 2}`, [...values, limit, offset]),
     pool.query(`SELECT count(*)::int AS total FROM audit_logs a LEFT JOIN users u ON u.id = a.actor_id ${where}`, values),
@@ -4839,6 +5006,22 @@ app.get('/api/papers/:id/pdf', optionalAuth, async (req, res) => {
   const paper = rows[0]
   if (!paper || !canReadPaperPdf(paper, req)) return res.status(404).json({ error: 'Paper not found' })
   sendPdf(res, paper)
+})
+
+app.get('/api/papers/:id/validation', auth, async (req, res) => {
+  if (!isPgBigId(req.params.id)) return res.status(404).json({ error: 'Paper not found' })
+  const { rows } = await pool.query(
+    'SELECT id, user_id, status, authors, page_count, validation_report FROM papers WHERE id = $1',
+    [req.params.id]
+  )
+  const paper = rows[0]
+  if (!paper || !canReadPaperPdf(paper, req)) return res.status(404).json({ error: 'Paper not found' })
+  if (paper.validation_report == null) return res.status(404).json({ error: 'Validation report not found' })
+  res.json({
+    paper_id: String(paper.id),
+    page_count: paper.page_count,
+    validation_report: paper.validation_report,
+  })
 })
 
 const OPEN_FOR_REVIEW = ['pending', 'under_review']
@@ -6002,7 +6185,11 @@ app.use((err, req, res, _next) => {
     status: err.status || 500,
     code: err.code ?? 'unknown',
   })
-  res.status(err.status || 500).json({ error: err.status ? err.message : 'Server error' })
+  res.status(err.status || 500).json({
+    error: err.status ? err.message : 'Server error',
+    ...(err.status && err.field ? { field: err.field } : {}),
+    ...(err.status && err.code ? { code: err.code } : {}),
+  })
 })
 
 const server = app.listen(PORT, (err) => {
